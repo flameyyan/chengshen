@@ -41,3 +41,35 @@ begin
     alter publication supabase_realtime add table public.tasks;
   end if;
 end $$;
+
+-- ---------------------------------------------------------------
+-- 工作日志：每人每天一篇（2026-11 新增；旧项目单独运行这一段即可）
+create table if not exists public.work_logs (
+  user_id     uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  date        date not null,
+  content     text not null default '' check (char_length(content) <= 20000),
+  updated_at  bigint not null default (extract(epoch from now()) * 1000)::bigint,
+  primary key (user_id, date)
+);
+
+alter table public.work_logs enable row level security;
+
+drop policy if exists "own logs: select" on public.work_logs;
+drop policy if exists "own logs: insert" on public.work_logs;
+drop policy if exists "own logs: update" on public.work_logs;
+drop policy if exists "own logs: delete" on public.work_logs;
+
+create policy "own logs: select" on public.work_logs for select to authenticated using (user_id = auth.uid());
+create policy "own logs: insert" on public.work_logs for insert to authenticated with check (user_id = auth.uid());
+create policy "own logs: update" on public.work_logs for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
+create policy "own logs: delete" on public.work_logs for delete to authenticated using (user_id = auth.uid());
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'work_logs'
+  ) then
+    alter publication supabase_realtime add table public.work_logs;
+  end if;
+end $$;
