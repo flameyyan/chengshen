@@ -1,0 +1,36 @@
+# 每天访问一次数据库，减少 Supabase 免费项目因长期没有活动而被暂停的可能。
+# 只使用 config.js 里的公开密钥，未登录读不到任何事项或日志。
+# 运行失败时 GitHub 会发邮件提醒：多半是项目已被暂停，去 Supabase 后台点 Resume project。
+name: 保持数据库活跃
+
+on:
+  schedule:
+    - cron: '23 1 * * *' # 北京时间每天 9:23 左右
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/keepalive.yml', 'config.js']
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: 访问数据库
+        run: |
+          url=$(grep -oE "https://[a-z0-9]+\.supabase\.co" config.js | grep -v abcdefghijkl | head -1)
+          key=$(sed -nE "s/^ *supabaseKey: *'([^']+)'.*/\1/p" config.js)
+          for table in tasks work_logs; do
+            curl -fsS --retry 5 --retry-delay 20 --retry-all-errors -m 30 -o /dev/null \
+              -w "$table: %{http_code}\n" -H "apikey: $key" "$url/rest/v1/$table?select=updated_at&limit=1"
+          done
+      # 公开仓库 60 天没有提交时 GitHub 会停掉定时任务，这一步让它重新计时
+      - name: 保持定时任务启用
+        if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/keepalive.yml/enable"

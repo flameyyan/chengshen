@@ -97,8 +97,11 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 }
 .top > * { flex-shrink: 0; }
 .brand { display: flex; align-items: baseline; gap: 10px; margin-right: auto; }
-.brand h1 { font-family: var(--f-display); font-weight: 700; font-size: 21px; margin: 0; letter-spacing: -.02em; }
+.brand h1 { font-family: var(--f-display); font-weight: 700; font-size: 21px; margin: 0; letter-spacing: -.02em; white-space: nowrap; }
 .brand .mode { font-size: 12px; color: var(--muted); }
+.brand .mode:empty { display: none; }
+.sync { border: 0; border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 12px; line-height: 1.3; white-space: nowrap; color: var(--ink); background: var(--fill); cursor: pointer; }
+.sync::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--danger); vertical-align: 1px; }
 .nav { display: flex; align-items: center; gap: 4px; }
 .nav .period { font-family: var(--f-display); font-weight: 600; font-size: 17px; padding: 0 8px; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
 .nav .wk { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -299,7 +302,7 @@ body[data-view="log"] .cal, body:not([data-view="log"]) .logp { display: none; }
   .phone-only { display: inline; }
 
   .top { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "brand theme new" "nav nav seg"; gap: 10px 8px; padding-block: 10px; margin-bottom: 12px; }
-  .brand { grid-area: brand; margin: 0; }
+  .brand { grid-area: brand; margin: 0; flex-wrap: wrap; gap: 4px 10px; }
   .brand h1 { font-size: 26px; }
   .brand .mode, .nav .wk { display: none; }
   .theme { grid-area: theme; }
@@ -396,7 +399,7 @@ body[data-view="log"] .cal, body:not([data-view="log"]) .logp { display: none; }
 </div>
 
 <header class="top">
-  <div class="brand"><h1>成神之路</h1><span class="mode" id="mode">正在连接…</span></div>
+  <div class="brand"><h1>成神之路</h1><span class="mode" id="mode">正在连接…</span><button class="sync" id="sync" type="button" title="点一下立即重试" hidden></button></div>
   <div class="nav">
     <button class="btn icon" id="prev" aria-label="上一段">‹</button>
     <button class="btn" id="today">今天</button>
@@ -563,6 +566,7 @@ body[data-view="log"] .cal, body:not([data-view="log"]) .logp { display: none; }
   let logs = {};
   let logDate = fmt(today());
   let logDirty = false;
+  let logParked = false; // the status line says this log is waiting to be sent
   let filter = pref.get('filter', 'todo');
   let anchor = today();
   let tasks = {};
@@ -586,8 +590,28 @@ body[data-view="log"] .cal, body:not([data-view="log"]) .logp { display: none; }
     category: r.category, priority: r.priority, done: r.done, createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
   });
 
+  // ---------- offline safety: every change goes into this browser's storage first and is
+  // removed only after the cloud has confirmed it, so a dead network or a paused database loses nothing ----------
+  const ls = {
+    get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
+    del(k) { try { localStorage.removeItem(k); } catch {} },
+    keys(p) { try { return Object.keys(localStorage).filter((k) => k.startsWith(p)); } catch { return []; } },
+  };
+  let lastStamp = 0;
+  const stamp = () => (lastStamp = Math.max(Date.now(), lastStamp + 1));
+  const within = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('timeout')), ms))]);
+  const cutoff = (q, ms = 15000) => { const c = new AbortController(); setTimeout(() => c.abort(), ms); return q.abortSignal(c.signal); };
+  // worth retrying: no answer at all, server trouble, expired login, rate limit
+  const transient = (r) => !r.status || r.status >= 500 || [401, 408, 429].includes(r.status);
+  const RETRY_MS = 20000;
+  const LOG_MERGE_MARK = '【离线时写的内容】';
+
   const Store = {
-    mode: 'loading', user: null, channel: null, chains: {},
+    mode: 'loading', user: null, channel: null,
+    outbox: {},          // 't:<id>' / 'l:<date>' -> { v, at, base, sent }
+    offline: false, synced: false, needPull: false, again: false, busy: false, running: null, retryTimer: null, cacheTimer: null, recovered: 0,
+
     async init() {
       if (!sb) {
         this.mode = 'local';
@@ -599,116 +623,255 @@ body[data-view="log"] .cal, body:not([data-view="log"]) .logp { display: none; }
       }
       this.mode = 'cloud';
       sb.auth.onAuthStateChange((event, session) => {
-        if (session?.user && this.user?.id !== session.user.id) setTimeout(() => this.start(session.user), 0);
-        if (event === 'SIGNED_OUT') this.stop();
+        if (event === 'SIGNED_OUT') { this.stop(); return; }
+        if (session?.user) setTimeout(() => { if (this.user?.id === session.user.id) { if (this.offline) this.sync(true); } else this.start(session.user); }, 0);
       });
-      const { data } = await sb.auth.getSession();
-      if (data.session) this.start(data.session.user); else showAuth();
-      document.addEventListener('visibilitychange', () => { if (!document.hidden && this.user) this.refresh(); });
-      window.addEventListener('online', () => { if (this.user) this.refresh(); });
+      document.addEventListener('visibilitychange', () => { if (!document.hidden && this.user) this.sync(true); });
+      window.addEventListener('online', () => { if (this.user) this.sync(true); });
+      window.addEventListener('pagehide', () => { if (this.user && loaded) this.saveCache(true); });
+      // when the login service cannot be reached, open with what this browser remembers
+      const last = ls.get('planner.lastUser');
+      const slow = last && setTimeout(() => { if (!this.user) this.start(last); }, 2500);
+      const { data, error } = await sb.auth.getSession();
+      clearTimeout(slow);
+      if (data?.session) this.start(data.session.user);
+      else if (error?.name === 'AuthRetryableFetchError' && last) this.start(last);
+      else if (this.user) this.stop();
+      else showAuth();
     },
-    async start(user) {
+    start(user) {
       if (this.user?.id === user.id) return;
-      this.user = user;
+      this.user = { id: user.id, email: user.email };
+      ls.set('planner.lastUser', this.user);
       hideAuth();
       $('acct-email').textContent = user.email || '';
       $('signout').hidden = false;
-      $('mode').textContent = '云端同步';
-      await this.refresh();
-      this.subscribe();
+      this.loadOutbox();
+      const cached = ls.get('planner.cache.' + user.id);
+      if (cached) {
+        tasks = cached.tasks || {}; logs = cached.logs || {};
+        for (const [k, e] of Object.entries(this.outbox)) this.overlay(k, e, tasks, logs);
+        loaded = true; loadLogEditor(); render();
+      }
+      this.paintSync();
+      return this.sync(true);
     },
     stop() {
+      if (this.user) {
+        if (logDirty) flushLog();
+        clearTimeout(this.cacheTimer);
+        ls.del('planner.cache.' + this.user.id); ls.del('planner.lastUser');
+      }
+      clearTimeout(this.retryTimer);
       this.channel?.unsubscribe(); this.channel = null; this.user = null;
-      tasks = {}; logs = {}; loaded = false; loadLogEditor(); render();
+      this.outbox = {}; this.offline = false; this.synced = false; this.recovered = 0; // unsent changes stay in storage for the next sign-in
+      tasks = {}; logs = {}; loaded = false; loadLogEditor(); render(); this.paintSync();
       $('acct-email').textContent = ''; $('signout').hidden = true;
       showAuth();
     },
-    async refresh() {
-      const [t, l] = await Promise.all([
-        sb.from('tasks').select('*'),
-        sb.from('work_logs').select('date,content,updated_at'),
-      ]);
-      if (t.error) { toast('载入失败：' + t.error.message); return; }
-      const next = {};
-      t.data.forEach((r) => { next[r.id] = fromRow(r); });
-      tasks = next;
-      if (!l.error) {
-        const nl = {};
-        l.data.forEach((r) => { nl[r.date] = { content: r.content, updatedAt: Number(r.updated_at) }; });
-        logs = nl;
-        if (!logDirty) loadLogEditor();
+
+    // ----- outbox -----
+    obKey(key) { return `planner.ob.${this.user.id}.${key}`; },
+    put(key, e) { this.outbox[key] = e; e.saved = ls.set(this.obKey(key), { ...e, bad: undefined }); return e; },
+    settle(key, e) {
+      if (this.outbox[key] === e) delete this.outbox[key];
+      else if (this.outbox[key]) this.outbox[key].base = e.at; // edited again meanwhile; that edit builds on this one
+      if (ls.get(this.obKey(key))?.at === e.at) ls.del(this.obKey(key));
+    },
+    // storage is shared by all tabs, so it decides what is still waiting
+    loadOutbox() {
+      const p = this.obKey(''), stored = new Set();
+      for (const full of ls.keys(p)) {
+        const key = full.slice(p.length), e = ls.get(full);
+        if (!e) continue;
+        stored.add(key);
+        if (!this.outbox[key] || this.outbox[key].at < e.at) this.outbox[key] = { ...e, saved: true };
       }
-      loaded = true; render();
+      for (const [k, e] of Object.entries(this.outbox)) if (e.saved && !stored.has(k)) delete this.outbox[k];
+    },
+    pending() { return Object.keys(this.outbox).length; },
+    overlay(key, e, t, l) {
+      const id = key.slice(2);
+      if (key[0] === 't') { if (e.v) t[id] = e.v; else delete t[id]; }
+      else if (e.v.trim()) l[id] = { content: e.v, updatedAt: e.at }; else delete l[id];
+    },
+    saveCache(now) {
+      clearTimeout(this.cacheTimer);
+      const go = () => { if (this.user && loaded) ls.set('planner.cache.' + this.user.id, { tasks, logs }); };
+      if (now) go(); else this.cacheTimer = setTimeout(go, 1000);
+    },
+
+    // ----- sync: one loop at a time; pull first after any trouble, then push -----
+    sync(pull) {
+      if (pull) this.needPull = true;
+      this.again = true;
+      if (!this.busy) { this.busy = true; this.running = this.loop(); }
+      return this.running;
+    },
+    async loop() {
+      try {
+        while (this.again && this.user) {
+          this.again = false;
+          const uid = this.user.id;
+          let ok = false;
+          try {
+            // without a valid login the database would answer "empty", which must never be taken for real data
+            const { data } = await within(sb.auth.getSession(), 10000);
+            ok = data?.session?.user?.id === uid && (!this.needPull || await this.pull(uid)) && await this.push(uid);
+          } catch (e) { console.warn('sync', e); }
+          if (this.user?.id !== uid) continue;
+          if (ok) this.setOnline(); else { this.setOffline(); break; }
+        }
+      } finally { this.busy = false; }
+    },
+    setOnline() {
+      clearTimeout(this.retryTimer); this.synced = true;
+      const n = this.recovered; this.recovered = 0;
+      if (this.offline) { this.offline = false; toast(n ? `已连上云端，补传了 ${n} 项` : '已连上云端'); }
+      this.saveCache(); this.paintSync();
+    },
+    setOffline() {
+      const first = !this.offline;
+      this.offline = true; this.needPull = true;
+      clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => { if (this.user) this.sync(true); }, RETRY_MS);
+      if (first) {
+        const lost = Object.values(this.outbox).some((e) => !e.saved);
+        toast(lost ? '连不上云端，本机也存不下，请先复制内容' : '连不上云端，内容会先存在本机，连上后自动补传');
+      }
+      this.paintSync();
+    },
+    paintSync() {
+      if (this.mode !== 'cloud') return;
+      const n = this.pending(), bad = Object.values(this.outbox).filter((e) => e.bad).length;
+      $('mode').textContent = !this.user || this.offline || bad ? '' : this.synced ? '云端同步' : '正在连接…';
+      $('sync').hidden = !this.user || (!this.offline && !bad);
+      $('sync').textContent = this.offline ? (n ? `未连接 · ${n} 项待同步` : '未连接云端') : `${bad} 项没同步成功`;
+      if (logParked && !logDirty && !this.outbox['l:' + logDate]) setLogStatus(`已保存 ${nowHM()}`);
+    },
+    async pull(uid) {
+      this.loadOutbox();
+      const [t, l] = await Promise.all([
+        cutoff(sb.from('tasks').select('*')),
+        cutoff(sb.from('work_logs').select('date,content,updated_at')),
+      ]);
+      if (this.user?.id !== uid) return false;
+      if (t.error || (l.error && transient(l))) return false;
+      if (logDirty) flushLog(); // from here to the end nothing can be typed in between
+      const nt = {}, nl = l.error ? { ...logs } : {};
+      t.data.forEach((r) => { nt[r.id] = fromRow(r); });
+      if (!l.error) l.data.forEach((r) => { nl[r.date] = { content: r.content, updatedAt: Number(r.updated_at) }; });
+      let merged = 0;
+      for (const [key, e0] of Object.entries(this.outbox)) {
+        let e = e0; const id = key.slice(2);
+        if (key[0] === 't') {
+          if (nt[id] && nt[id].updatedAt > e.at) { this.settle(key, e); continue; } // changed later on another device
+        } else {
+          const c = nl[id];
+          if (c && c.updatedAt !== e.base && !e.sent.includes(c.updatedAt)) {
+            // another device wrote this day's log meanwhile: keep both texts
+            const mine = e.v.trim();
+            if (!mine || c.content.includes(mine)) { this.settle(key, e); continue; }
+            const both = !mine.includes(c.content.trim());
+            e = this.put(key, { v: both ? `${c.content.trim()}\n\n${LOG_MERGE_MARK}\n${mine}` : e.v, at: stamp(), base: c.updatedAt, sent: [] });
+            if (both) merged++;
+          }
+        }
+        this.overlay(key, e, nt, nl);
+      }
+      tasks = nt; logs = nl;
+      this.needPull = false; loaded = true;
+      if (logText.value !== (logs[logDate]?.content || '')) loadLogEditor();
+      render();
+      if (merged) toast('两台设备都写了同一天的日志，已合并保留');
+      if (!this.channel) this.subscribe();
+      return true;
+    },
+    async push(uid) {
+      for (const key of Object.keys(this.outbox)) {
+        const e = this.outbox[key];
+        if (!e || e.bad) continue;
+        const id = key.slice(2);
+        e.sent = [...e.sent, e.at].slice(-20); this.put(key, e);
+        const empty = key[0] === 't' ? !e.v : !e.v.trim();
+        const table = sb.from(key[0] === 't' ? 'tasks' : 'work_logs');
+        const r = await cutoff(key[0] === 't'
+          ? (empty ? table.delete().eq('id', id) : table.upsert({ id, ...toRow(e.v) }))
+          : (empty ? table.delete().eq('date', id) : table.upsert({ user_id: uid, date: id, content: e.v, updated_at: e.at }, { onConflict: 'user_id,date' })));
+        if (this.user?.id !== uid) return false;
+        if (r.error) {
+          if (transient(r)) return false;
+          e.bad = true; toast('保存失败：' + r.error.message); // kept in this browser, tried again on next open or edit
+          continue;
+        }
+        this.settle(key, e);
+        if (this.offline) this.recovered++;
+      }
+      return true;
     },
     subscribe() {
-      this.channel?.unsubscribe();
       this.channel = sb.channel('tasks-' + this.user.id)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks' }, (p) => {
+          const id = p.eventType === 'DELETE' ? p.old?.id : p.new?.id;
+          if (!id || this.outbox['t:' + id]) return; // this device has a newer edit on its way
           if (p.eventType === 'DELETE') {
-            const id = p.old?.id;
-            if (id && tasks[id]) { tasks = { ...tasks }; delete tasks[id]; render(); }
+            if (tasks[id]) { tasks = { ...tasks }; delete tasks[id]; render(); this.saveCache(); }
             return;
           }
           const r = p.new;
-          if (!r || r.user_id !== this.user?.id) return;
+          if (r.user_id !== this.user?.id) return;
           // ignore echoes older than what this device already shows
           if (tasks[r.id] && (tasks[r.id].updatedAt || 0) > Number(r.updated_at)) return;
-          tasks = { ...tasks, [r.id]: fromRow(r) }; render();
+          tasks = { ...tasks, [r.id]: fromRow(r) }; render(); this.saveCache();
         })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'work_logs' }, (p) => {
+          const d = p.eventType === 'DELETE' ? p.old?.date : p.new?.date;
+          if (!d || this.outbox['l:' + d]) return;
           if (p.eventType === 'DELETE') {
-            const d = p.old?.date;
-            if (d && logs[d]) { logs = { ...logs }; delete logs[d]; onRemoteLog(d); }
+            if (logs[d]) { logs = { ...logs }; delete logs[d]; onRemoteLog(d); this.saveCache(); }
             return;
           }
           const r = p.new;
-          if (!r || r.user_id !== this.user?.id) return;
+          if (r.user_id !== this.user?.id) return;
           if (logs[r.date] && (logs[r.date].updatedAt || 0) > Number(r.updated_at)) return;
           logs = { ...logs, [r.date]: { content: r.content, updatedAt: Number(r.updated_at) } };
-          onRemoteLog(r.date);
+          onRemoteLog(r.date); this.saveCache();
         })
         .subscribe();
     },
-    saveLocal() { try { localStorage.setItem('planner.tasks', JSON.stringify(tasks)); } catch {} },
+
+    // ----- edits -----
+    saveLocal() { try { localStorage.setItem('planner.tasks', JSON.stringify(tasks)); } catch { toast('本机空间不足，没保存上'); } },
     write(id, data) {
-      if (data) tasks = { ...tasks, [id]: data }; else { tasks = { ...tasks }; delete tasks[id]; }
+      const at = stamp();
+      if (data) { data = { ...data, updatedAt: at }; tasks = { ...tasks, [id]: data }; } else { tasks = { ...tasks }; delete tasks[id]; }
       render();
       if (this.mode !== 'cloud') { this.saveLocal(); return; }
-      this.chains[id] = (this.chains[id] || Promise.resolve())
-        .then(async () => {
-          const { error } = data
-            ? await sb.from('tasks').upsert({ id, ...toRow(data) })
-            : await sb.from('tasks').delete().eq('id', id);
-          if (error) throw error;
-        })
-        .catch((e) => toast('保存失败：' + (e?.message || '请检查网络后重试')));
+      if (!this.user) return;
+      this.put('t:' + id, { v: data, at, base: 0, sent: this.outbox['t:' + id]?.sent || [] });
+      this.paintSync(); this.sync();
     },
     add(data) {
       const id = uuid();
-      this.write(id, { ...data, createdAt: data.createdAt || Date.now(), updatedAt: Date.now() });
+      this.write(id, { ...data, createdAt: data.createdAt || Date.now() });
       return id;
     },
-    patch(id, p) { if (tasks[id]) this.write(id, { ...tasks[id], ...p, updatedAt: Date.now() }); },
+    patch(id, p) { if (tasks[id]) this.write(id, { ...tasks[id], ...p }); },
     remove(id) { this.write(id, null); },
-    // one log per day; an emptied log is deleted. Resolves true when saved.
-    writeLog(date, content) {
-      const empty = !content.trim();
-      if (empty) { logs = { ...logs }; delete logs[date]; }
-      else logs = { ...logs, [date]: { content, updatedAt: Date.now() } };
+    // one log per day; an emptied log is deleted. Resolves 'cloud', 'local' (waiting to be sent) or false.
+    async writeLog(date, content) {
+      const at = stamp(), key = 'l:' + date, prev = this.outbox[key];
+      const base = prev ? prev.base : (logs[date]?.updatedAt || 0);
+      if (!content.trim()) { logs = { ...logs }; delete logs[date]; }
+      else logs = { ...logs, [date]: { content, updatedAt: at } };
       renderLogSide();
-      if (this.mode !== 'cloud') {
-        try { localStorage.setItem('planner.logs', JSON.stringify(logs)); return Promise.resolve(true); } catch { return Promise.resolve(false); }
-      }
-      const key = 'log:' + date;
-      const run = (this.chains[key] || Promise.resolve()).then(async () => {
-        const { error } = empty
-          ? await sb.from('work_logs').delete().eq('date', date)
-          : await sb.from('work_logs').upsert({ user_id: this.user.id, date, content, updated_at: logs[date].updatedAt }, { onConflict: 'user_id,date' });
-        if (error) throw error;
-        return true;
-      }).catch((e) => { toast('日志保存失败：' + (e?.message || '请检查网络')); return false; });
-      this.chains[key] = run;
-      return run;
+      if (this.mode !== 'cloud') return ls.set('planner.logs', logs) && 'cloud';
+      if (!this.user) return false;
+      const e = this.put(key, { v: content, at, base, sent: prev?.sent || [] });
+      this.paintSync();
+      const wasOffline = this.offline, done = this.sync();
+      if (!wasOffline) await done;
+      return !e.bad && this.outbox[key] !== e ? 'cloud' : e.saved && !e.bad ? 'local' : false;
     },
   };
 
@@ -740,7 +903,17 @@ body[data-view="log"] .cal, body:not([data-view="log"]) .logp { display: none; }
     if (error) authMsg(authError(error), true);
     else if (!data.session) authMsg('确认邮件已发送，到邮箱点链接后再回来登录');
   };
-  $('signout').onclick = async () => { await sb?.auth.signOut(); };
+  $('signout').onclick = async () => {
+    flushLog();
+    if (Store.pending()) await Store.sync(true);
+    const n = Store.pending();
+    if (n && !confirm(`还有 ${n} 项内容没同步到云端，会留在这个浏览器里，下次登录后自动补传。确定退出吗？`)) return;
+    await sb?.auth.signOut();
+  };
+  $('sync').onclick = () => {
+    Object.values(Store.outbox).forEach((e) => { e.bad = false; });
+    Store.sync(true);
+  };
 
   // ---------- backup ----------
   $('export-btn').onclick = () => {
@@ -1017,7 +1190,7 @@ body[data-view="log"] .cal, body:not([data-view="log"]) .logp { display: none; }
   let logTimer = null;
   const logText = $('log-text');
   const nowHM = () => { const n = new Date(); return `${pad(n.getHours())}:${pad(n.getMinutes())}`; };
-  const setLogStatus = (text, err) => { $('log-status').textContent = text; $('log-status').classList.toggle('err', !!err); };
+  const setLogStatus = (text, err) => { logParked = false; $('log-status').textContent = text; $('log-status').classList.toggle('err', !!err); };
   const paintCount = () => { const n = logText.value.replace(/\s/g, '').length; $('log-count').textContent = n ? `${n} 字` : ''; };
 
   function loadLogEditor() {
@@ -1026,8 +1199,10 @@ body[data-view="log"] .cal, body:not([data-view="log"]) .logp { display: none; }
     logText.value = logs[logDate]?.content || '';
     const at = logs[logDate]?.updatedAt;
     setLogStatus(at ? `上次保存 ${new Date(at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : '');
+    if (Store.user && Store.outbox['l:' + logDate]) parkLog();
     paintCount();
   }
+  const parkLog = () => { setLogStatus('已存在本机，连上云端后自动同步'); logParked = true; };
   function flushLog() {
     if (!logDirty) return;
     clearTimeout(logTimer); logDirty = false;
@@ -1035,7 +1210,7 @@ body[data-view="log"] .cal, body:not([data-view="log"]) .logp { display: none; }
     setLogStatus('正在保存…');
     Store.writeLog(d, logText.value).then((ok) => {
       if (d !== logDate || logDirty) return;
-      if (ok) setLogStatus(`已保存 ${nowHM()}`); else { setLogStatus('没保存上，继续输入会自动重试', true); logDirty = true; }
+      if (ok === 'cloud') setLogStatus(`已保存 ${nowHM()}`); else if (ok) parkLog(); else { setLogStatus('没保存上，继续输入会自动重试', true); logDirty = true; }
     });
   }
   function setLogDate(d) {
